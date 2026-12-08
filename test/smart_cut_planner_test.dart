@@ -550,14 +550,14 @@ void main() {
       expect(flags, contains('-profile:v high'));
       expect(flags, contains('-level:v 4.1'));
       expect(flags, contains('-pix_fmt yuv420p'));
-      expect(flags, contains('-x264-params "bf=2:open-gop=0"'));
+      expect(flags, contains('-x264-params "bframes=2:open-gop=0"'));
       expect(flags, contains('-colorspace bt709'));
       expect(flags, contains('-color_primaries bt709'));
       expect(flags, contains('-color_trc bt709'));
       expect(flags, contains('-color_range tv'));
     });
 
-    test('ignores unknown/unspecified tags and forces bf=0 on baseline profile', () {
+    test('ignores unknown/unspecified tags and forces bframes=0 on baseline profile', () {
       final flags = SmartCutPlanner.buildMatchedX264Flags(
         _validParams(
           profile: 'Constrained Baseline',
@@ -572,7 +572,7 @@ void main() {
 
       expect(flags, contains('-profile:v baseline'));
       expect(flags, contains('-level:v 3.1'));
-      expect(flags, contains('-x264-params "bf=0:open-gop=0"'));
+      expect(flags, contains('-x264-params "bframes=0:open-gop=0"'));
       expect(flags, isNot(contains('-colorspace')));
       expect(flags, isNot(contains('-color_primaries')));
       expect(flags, isNot(contains('-color_trc')));
@@ -605,7 +605,7 @@ void main() {
       );
       expect(
         singleBFlags,
-        contains('-x264-params "bf=1:open-gop=0:ref=4:b-pyramid=none"'),
+        contains('-x264-params "bframes=1:open-gop=0:ref=4:b-pyramid=none"'),
       );
 
       final pyramidFlags = SmartCutPlanner.buildMatchedX264Flags(
@@ -613,7 +613,7 @@ void main() {
       );
       expect(
         pyramidFlags,
-        contains('-x264-params "bf=2:open-gop=0:ref=16:b-pyramid=normal"'),
+        contains('-x264-params "bframes=2:open-gop=0:ref=16:b-pyramid=normal"'),
       );
 
       final shallowReorderFlags = SmartCutPlanner.buildMatchedX264Flags(
@@ -621,7 +621,7 @@ void main() {
       );
       expect(
         shallowReorderFlags,
-        contains('-x264-params "bf=2:open-gop=0:ref=3:b-pyramid=none"'),
+        contains('-x264-params "bframes=2:open-gop=0:ref=3:b-pyramid=none"'),
       );
 
       final packets = _buildCfrPackets(
@@ -631,6 +631,58 @@ void main() {
         withClosedBFrames: true,
       );
       expect(SmartCutPlanner.computeReorderFrames(packets, 30.0), greaterThanOrEqualTo(1));
+    });
+
+    test('omits b-pyramid when bFrames is zero or forced to zero by baseline profile', () {
+      final noBFrameFlags = SmartCutPlanner.buildMatchedX264Flags(
+        _validParams(hasBFrames: 0, reorderFrames: 0),
+      );
+      expect(noBFrameFlags, contains('-x264-params "bframes=0:open-gop=0"'));
+      expect(noBFrameFlags, isNot(contains('b-pyramid=')));
+
+      final baselineWithReorder = SmartCutPlanner.buildMatchedX264Flags(
+        _validParams(
+          profile: 'Baseline',
+          hasBFrames: 2,
+          reorderFrames: 1,
+        ),
+      );
+      expect(
+        baselineWithReorder,
+        contains('-x264-params "bframes=0:open-gop=0"'),
+      );
+      expect(baselineWithReorder, isNot(contains('b-pyramid=')));
+    });
+
+    test('computeReorderFrames measures keyframes only and falls back to first valid packet', () {
+      const noPyramidPackets = [
+        SmartCutPacket(pts: 0.0, dts: -0.033333, isKeyFrame: true),
+        SmartCutPacket(pts: 0.100, dts: 0.000),
+        SmartCutPacket(pts: 0.033333, dts: 0.033333),
+        SmartCutPacket(pts: 0.066667, dts: 0.066667),
+      ];
+      expect(
+        SmartCutPlanner.computeReorderFrames(noPyramidPackets, 30.0),
+        equals(1),
+      );
+
+      const normalPyramidPackets = [
+        SmartCutPacket(pts: 0.0, dts: -0.066667, isKeyFrame: true),
+        SmartCutPacket(pts: 0.133333, dts: -0.033333),
+      ];
+      expect(
+        SmartCutPlanner.computeReorderFrames(normalPyramidPackets, 30.0),
+        equals(2),
+      );
+
+      const noKeyframesFallback = [
+        SmartCutPacket(pts: 0.033333, dts: 0.0),
+        SmartCutPacket(pts: 0.100, dts: 0.0),
+      ];
+      expect(
+        SmartCutPlanner.computeReorderFrames(noKeyframesFallback, 30.0),
+        equals(1),
+      );
     });
   });
 

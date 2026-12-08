@@ -299,16 +299,31 @@ class SmartCutPlanner {
     return false;
   }
 
-  /// Estimates actual B-frame reordering depth from probed packet timestamps:
-  /// `round(max(pts - dts) * fps)` clamped to `0..16`.
+  /// Estimates actual B-frame reordering depth from probed keyframe packet
+  /// timestamps (`round(max(pts - dts) * fps)` clamped to `0..16`). Falls back
+  /// to the first valid packet only when no valid keyframe packet is present.
   static int computeReorderFrames(List<SmartCutPacket> packets, double fps) {
     if (packets.isEmpty || !fps.isFinite || fps <= 0.0) return 0;
     var maxDelta = 0.0;
+    var foundValidKeyframe = false;
     for (final packet in packets) {
-      if (!packet.pts.isFinite || !packet.dts.isFinite) continue;
+      if (!packet.isKeyFrame || !packet.pts.isFinite || !packet.dts.isFinite) {
+        continue;
+      }
+      foundValidKeyframe = true;
       final delta = packet.pts - packet.dts;
       if (delta > maxDelta) {
         maxDelta = delta;
+      }
+    }
+    if (!foundValidKeyframe) {
+      for (final packet in packets) {
+        if (!packet.pts.isFinite || !packet.dts.isFinite) continue;
+        final delta = packet.pts - packet.dts;
+        if (delta > maxDelta) {
+          maxDelta = delta;
+        }
+        break;
       }
     }
     return (maxDelta * fps).round().clamp(0, 16);
@@ -804,15 +819,17 @@ class SmartCutPlanner {
     final bFrames = mappedProfile == 'baseline'
         ? 0
         : params.hasBFrames.clamp(0, 16);
-    final x264Params = <String>['bf=$bFrames', 'open-gop=0'];
+    final x264Params = <String>['bframes=$bFrames', 'open-gop=0'];
     if (params.refs != null && params.refs! > 0) {
       x264Params.add('ref=${params.refs!.clamp(1, 16)}');
     }
-    final reorder = params.reorderFrames;
-    if (bFrames >= 2 && reorder != null && reorder >= 2) {
-      x264Params.add('b-pyramid=normal');
-    } else if (bFrames == 1 || (reorder != null && reorder <= 1)) {
-      x264Params.add('b-pyramid=none');
+    if (bFrames > 0) {
+      final reorder = params.reorderFrames;
+      if (bFrames >= 2 && reorder != null && reorder >= 2) {
+        x264Params.add('b-pyramid=normal');
+      } else if (bFrames == 1 || (reorder != null && reorder <= 1)) {
+        x264Params.add('b-pyramid=none');
+      }
     }
     flags.add('-x264-params "${x264Params.join(':')}"');
 

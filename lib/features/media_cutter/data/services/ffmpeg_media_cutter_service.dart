@@ -786,7 +786,7 @@ class FfmpegMediaCutterService {
           final isMergeStep = i == commands.length - 1;
           final synced = await _probeFastCopyAvSync(
             commands[i].outputPath,
-            checkStartTimes: isMergeStep,
+            checkStartTimes: true,
           );
           if (!synced) {
             if (isMergeStep) _deleteQuietly([outputPath]);
@@ -963,7 +963,7 @@ class FfmpegMediaCutterService {
           final isMergeStep = i == commands.length - 1;
           final synced = await _probeFastCopyAvSync(
             commands[i].outputPath,
-            checkStartTimes: isMergeStep,
+            checkStartTimes: true,
           );
           if (!synced) {
             if (isMergeStep) _deleteQuietly([outputPath]);

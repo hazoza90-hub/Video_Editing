@@ -88,11 +88,15 @@ class FfmpegSmartCutService {
   static SmartCutVideoParams? extractVideoParams(MediaInformation? info) {
     if (info == null) return null;
     StreamInformation? videoStream;
+    StreamInformation? audioStream;
     for (final stream in info.getStreams()) {
-      if (stream.getType() == 'video') {
+      final type = stream.getType();
+      if (type == 'video' && videoStream == null) {
         videoStream = stream;
-        break;
+      } else if (type == 'audio' && audioStream == null) {
+        audioStream = stream;
       }
+      if (videoStream != null && audioStream != null) break;
     }
     if (videoStream == null) return null;
 
@@ -126,6 +130,9 @@ class FfmpegSmartCutService {
       startTimeSeconds = videoStart ?? containerStart ?? 0.0;
     }
 
+    final audioStartTimeSeconds =
+        _parseSignedDouble(_readStringProp(audioStream, 'start_time')) ?? 0.0;
+
     return SmartCutVideoParams(
       codecName: codecName,
       profile: _readStringProp(videoStream, 'profile'),
@@ -143,6 +150,8 @@ class FfmpegSmartCutService {
       isVfr: isVfr,
       rotation: rotation,
       startTimeSeconds: startTimeSeconds,
+      refs: _readIntProp(videoStream, 'refs'),
+      audioStartTimeSeconds: audioStartTimeSeconds,
     );
   }
 
@@ -253,6 +262,15 @@ class FfmpegSmartCutService {
       final videoDuration = _parsePositiveDouble(
         _readStringProp(videoStream, 'duration'),
       );
+      final audioDuration = _parsePositiveDouble(
+        _readStringProp(audioStream, 'duration'),
+      );
+      final videoStartTime = _parseSignedDouble(
+        _readStringProp(videoStream, 'start_time'),
+      );
+      final audioStartTime = _parseSignedDouble(
+        _readStringProp(audioStream, 'start_time'),
+      );
       final containerDuration = _parsePositiveDouble(info.getDuration());
       final actualDuration = videoDuration ?? containerDuration;
 
@@ -271,6 +289,9 @@ class FfmpegSmartCutService {
         outputHeight: videoStream?.getHeight(),
         expectedWidth: params.width,
         expectedHeight: params.height,
+        audioDurationSeconds: audioDuration,
+        videoStartTimeSeconds: videoStartTime,
+        audioStartTimeSeconds: audioStartTime,
       );
     } on MediaCutterCancelledException {
       rethrow;
@@ -374,6 +395,21 @@ class FfmpegSmartCutService {
       );
     }
 
+    if (SmartCutPlanner.isVfrPackets(packets, params.fps)) {
+      return _logAndReturnSplitFallback(
+        SmartCutFallbackReason.vfrSource,
+        'Packet-level VFR detected',
+      );
+    }
+    final effectiveParams = params.reorderFrames != null
+        ? params
+        : params.copyWith(
+            reorderFrames: SmartCutPlanner.computeReorderFrames(
+              packets,
+              params.fps,
+            ),
+          );
+
     final plans = <SmartCutPlan>[];
     for (final range in ranges) {
       final plan = SmartCutPlanner.planSegment(
@@ -416,7 +452,7 @@ class FfmpegSmartCutService {
           keptSegments: [ranges[i]],
           totalDurationSeconds: totalDurationSeconds,
           hasAudio: hasAudio,
-          preProbedParams: params,
+          preProbedParams: effectiveParams,
           preProbedPackets: packets,
           prePlannedSegments: [plans[i]],
           onProgress: onProgress == null
@@ -508,6 +544,22 @@ class FfmpegSmartCutService {
         );
       }
 
+      if (prePlannedSegments == null &&
+          SmartCutPlanner.isVfrPackets(packets, params.fps)) {
+        return _logAndReturnFallback(
+          SmartCutFallbackReason.vfrSource,
+          'Packet-level VFR detected',
+        );
+      }
+      final effectiveParams = params.reorderFrames != null
+          ? params
+          : params.copyWith(
+              reorderFrames: SmartCutPlanner.computeReorderFrames(
+                packets,
+                params.fps,
+              ),
+            );
+
       final plans = prePlannedSegments ?? <SmartCutPlan>[];
       if (prePlannedSegments == null) {
         for (final segment in keptSegments) {
@@ -568,13 +620,16 @@ class FfmpegSmartCutService {
         final part = allParts[i];
 
         if (part.kind == SmartCutPartKind.copy && part.start > 0.0005) {
-          final seekStart = SmartCutPlanner.computeCopySeekStart(part, params);
+          final seekStart = SmartCutPlanner.computeCopySeekStart(
+            part,
+            effectiveParams,
+          );
           final landingPts = await _probeCopyLandingPts(inputPath, seekStart);
           if (_cancelled) throw const MediaCutterCancelledException();
           if (!SmartCutPlanner.isValidCopyLanding(
             landingPts: landingPts,
             expectedStartPts: part.start,
-            fps: params.fps,
+            fps: effectiveParams.fps,
           )) {
             return _logAndReturnFallback(
               SmartCutFallbackReason.verificationFailed,
@@ -591,13 +646,13 @@ class FfmpegSmartCutService {
                 inputPath: inputPath,
                 outputPath: partPath,
                 part: part,
-                params: params,
+                params: effectiveParams,
               )
             : SmartCutPlanner.buildCopyPartCommand(
                 inputPath: inputPath,
                 outputPath: partPath,
                 part: part,
-                params: params,
+                params: effectiveParams,
               );
 
         AppLogger().i(
@@ -675,13 +730,15 @@ class FfmpegSmartCutService {
           }(),
       ];
 
+      final hasMixedParts = SmartCutPlanner.hasMixedPartTypes(allParts);
       final mergeCmd = SmartCutPlanner.buildMergeCommand(
         concatListPath: concatFile.path,
         sourceInputPath: inputPath,
         outputPath: outputPath,
         keptSegments: audioSegments,
         hasAudio: hasAudio,
-        videoParams: params,
+        videoParams: effectiveParams,
+        hasMixedParts: hasMixedParts,
       );
       AppLogger().i('SmartCut merge command: $mergeCmd');
 
@@ -710,12 +767,23 @@ class FfmpegSmartCutService {
       }
 
       final mergeRc = await mergeSession.getReturnCode();
+      final mergeLogs = await mergeSession.getAllLogsAsString();
+      if (_cancelled) {
+        _deleteFileQuietly(outputPath);
+        throw const MediaCutterCancelledException();
+      }
       if (!ReturnCode.isSuccess(mergeRc)) {
-        final logs = await mergeSession.getAllLogsAsString();
         _deleteFileQuietly(outputPath);
         return _logAndReturnFallback(
           SmartCutFallbackReason.encodeFailed,
-          'SmartCut merge failed ($mergeRc): $logs',
+          'SmartCut merge failed ($mergeRc): $mergeLogs',
+        );
+      }
+      if (SmartCutPlanner.hasNonMonotonousDtsWarning(mergeLogs)) {
+        _deleteFileQuietly(outputPath);
+        return _logAndReturnFallback(
+          SmartCutFallbackReason.verificationFailed,
+          'Merge produced non-monotonous DTS warning; falling back to Precise',
         );
       }
 
@@ -726,7 +794,7 @@ class FfmpegSmartCutService {
         expectedDurationSeconds: expectedDuration,
         requestedDurationSeconds: requestedDuration,
         hasAudio: hasAudio,
-        params: params,
+        params: effectiveParams,
       );
       if (_cancelled) {
         _deleteFileQuietly(outputPath);

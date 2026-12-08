@@ -35,6 +35,9 @@ class SmartCutVideoParams {
   final bool isVfr;
   final int rotation;
   final double startTimeSeconds;
+  final int? refs;
+  final double audioStartTimeSeconds;
+  final int? reorderFrames;
 
   const SmartCutVideoParams({
     required this.codecName,
@@ -53,7 +56,39 @@ class SmartCutVideoParams {
     this.isVfr = false,
     this.rotation = 0,
     this.startTimeSeconds = 0.0,
+    this.refs,
+    this.audioStartTimeSeconds = 0.0,
+    this.reorderFrames,
   });
+
+  SmartCutVideoParams copyWith({
+    int? refs,
+    double? audioStartTimeSeconds,
+    int? reorderFrames,
+  }) {
+    return SmartCutVideoParams(
+      codecName: codecName,
+      profile: profile,
+      level: level,
+      pixFmt: pixFmt,
+      width: width,
+      height: height,
+      fps: fps,
+      timeBase: timeBase,
+      hasBFrames: hasBFrames,
+      colorSpace: colorSpace,
+      colorPrimaries: colorPrimaries,
+      colorTransfer: colorTransfer,
+      colorRange: colorRange,
+      isVfr: isVfr,
+      rotation: rotation,
+      startTimeSeconds: startTimeSeconds,
+      refs: refs ?? this.refs,
+      audioStartTimeSeconds:
+          audioStartTimeSeconds ?? this.audioStartTimeSeconds,
+      reorderFrames: reorderFrames ?? this.reorderFrames,
+    );
+  }
 }
 
 /// One video packet from FFprobe (`pts_time`, `dts_time`, `flags`) in demuxer
@@ -259,7 +294,81 @@ class SmartCutPlanner {
     }
     if (avg > 0.0 && r > 0.0) {
       final diffRatio = (avg - r).abs() / math.max(avg, r);
-      return diffRatio > 0.02;
+      return diffRatio > 0.01;
+    }
+    return false;
+  }
+
+  /// Estimates actual B-frame reordering depth from probed packet timestamps:
+  /// `round(max(pts - dts) * fps)` clamped to `0..16`.
+  static int computeReorderFrames(List<SmartCutPacket> packets, double fps) {
+    if (packets.isEmpty || !fps.isFinite || fps <= 0.0) return 0;
+    var maxDelta = 0.0;
+    for (final packet in packets) {
+      if (!packet.pts.isFinite || !packet.dts.isFinite) continue;
+      final delta = packet.pts - packet.dts;
+      if (delta > maxDelta) {
+        maxDelta = delta;
+      }
+    }
+    return (maxDelta * fps).round().clamp(0, 16);
+  }
+
+  /// Returns `true` when [parts] combines `reencode` and `copy` parts (or has
+  /// multiple `reencode` parts), meaning inline SPS/PPS parameters may change
+  /// across splice points and ISO BMFF output must use `-tag:v avc3`.
+  static bool hasMixedPartTypes(List<SmartCutPart> parts) {
+    var reencodeCount = 0;
+    var copyCount = 0;
+    for (final part in parts) {
+      if (part.kind == SmartCutPartKind.reencode) {
+        reencodeCount++;
+      } else {
+        copyCount++;
+      }
+    }
+    return (reencodeCount > 0 && copyCount > 0) || reencodeCount > 1;
+  }
+
+  /// Detects FFmpeg's `Non-monotonous DTS` warning in muxer logs
+  /// (case-insensitive).
+  static bool hasNonMonotonousDtsWarning(String? ffmpegLogs) {
+    if (ffmpegLogs == null || ffmpegLogs.isEmpty) return false;
+    return ffmpegLogs.toLowerCase().contains('non-monotonous dts');
+  }
+
+  /// Detects variable frame rate (VFR) from actual packet presentation
+  /// timestamps: returns `true` when >5% of inter-frame deltas deviate from
+  /// `1/fps` beyond `max(4ms, 15% of frameDur)` or when cumulative span drifts
+  /// beyond `max(60ms, 2 frames)`.
+  static bool isVfrPackets(List<SmartCutPacket> packets, double fps) {
+    if (packets.length < 5 || !fps.isFinite || fps <= 0.0) return false;
+    final ptsList = <double>[
+      for (final packet in packets)
+        if (packet.pts.isFinite) packet.pts,
+    ];
+    if (ptsList.length < 5) return false;
+    ptsList.sort();
+
+    final frameDur = 1.0 / fps;
+    final deltaThreshold = math.max(0.004, frameDur * 0.15);
+    final totalIntervals = ptsList.length - 1;
+    var deviantCount = 0;
+    for (var i = 1; i < ptsList.length; i++) {
+      final delta = ptsList[i] - ptsList[i - 1];
+      if ((delta - frameDur).abs() > deltaThreshold) {
+        deviantCount++;
+      }
+    }
+    if ((deviantCount / totalIntervals) > 0.05) {
+      return true;
+    }
+
+    final actualSpan = ptsList.last - ptsList.first;
+    final expectedSpan = totalIntervals * frameDur;
+    final cumulativeThreshold = math.max(0.06, frameDur * 2.0);
+    if ((actualSpan - expectedSpan).abs() > cumulativeThreshold) {
+      return true;
     }
     return false;
   }
@@ -441,7 +550,11 @@ class SmartCutPlanner {
       return SmartCutFallbackReason.rotatedSource;
     }
     if (!params.startTimeSeconds.isFinite ||
-        params.startTimeSeconds.abs() > 0.005) {
+        params.startTimeSeconds.abs() > 0.005 ||
+        !params.audioStartTimeSeconds.isFinite ||
+        params.audioStartTimeSeconds.abs() > 0.005 ||
+        (params.startTimeSeconds - params.audioStartTimeSeconds).abs() >
+            0.005) {
       return SmartCutFallbackReason.nonZeroStartTime;
     }
     final trc = params.colorTransfer?.trim().toLowerCase();
@@ -691,7 +804,17 @@ class SmartCutPlanner {
     final bFrames = mappedProfile == 'baseline'
         ? 0
         : params.hasBFrames.clamp(0, 16);
-    flags.add('-x264-params "bf=$bFrames:open-gop=0"');
+    final x264Params = <String>['bf=$bFrames', 'open-gop=0'];
+    if (params.refs != null && params.refs! > 0) {
+      x264Params.add('ref=${params.refs!.clamp(1, 16)}');
+    }
+    final reorder = params.reorderFrames;
+    if (bFrames >= 2 && reorder != null && reorder >= 2) {
+      x264Params.add('b-pyramid=normal');
+    } else if (bFrames == 1 || (reorder != null && reorder <= 1)) {
+      x264Params.add('b-pyramid=none');
+    }
+    flags.add('-x264-params "${x264Params.join(':')}"');
 
     final colorSpace = _normalizeColorSpace(params.colorSpace);
     if (colorSpace != null) {
@@ -751,7 +874,7 @@ class SmartCutPlanner {
 
       filter.write(
         '[$inputIdx:a:0]atrim=start=${_fmt6(start)}:end=${_fmt6(end)},'
-        'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0',
+        'asetpts=PTS-${_fmt6(start)}/TB,aresample=async=1:first_pts=0',
       );
       if (hasInFade) {
         filter.write(',afade=t=in:st=0:d=${_fmtFade(fade)}');
@@ -794,6 +917,9 @@ class SmartCutPlanner {
     int? expectedWidth,
     int? expectedHeight,
     double? requestedDurationSeconds,
+    double? audioDurationSeconds,
+    double? videoStartTimeSeconds,
+    double? audioStartTimeSeconds,
   }) {
     if (fileSizeBytes != null && fileSizeBytes <= 0) {
       return const SmartCutVerificationResult.invalid(
@@ -869,6 +995,40 @@ class SmartCutPlanner {
           '(actual=${actualDurationSeconds.toStringAsFixed(3)}s, '
           'requested=${requestedDurationSeconds.toStringAsFixed(3)}s)',
         );
+      }
+    }
+
+    if (expectAudio) {
+      if (audioDurationSeconds != null &&
+          audioDurationSeconds.isFinite &&
+          audioDurationSeconds > 0.0) {
+        final avDurTolerance = math.max(
+          0.08,
+          (fps.isFinite && fps > 0.0) ? (2.5 / fps) : 0.08,
+        );
+        final avDurDiff = (actualDurationSeconds - audioDurationSeconds).abs();
+        if (avDurDiff > avDurTolerance) {
+          return SmartCutVerificationResult.invalid(
+            'Output A/V duration mismatch ${avDurDiff.toStringAsFixed(3)}s '
+            'exceeds tolerance ${avDurTolerance.toStringAsFixed(3)}s '
+            '(video=${actualDurationSeconds.toStringAsFixed(3)}s, '
+            'audio=${audioDurationSeconds.toStringAsFixed(3)}s)',
+          );
+        }
+      }
+      if (videoStartTimeSeconds != null &&
+          audioStartTimeSeconds != null &&
+          videoStartTimeSeconds.isFinite &&
+          audioStartTimeSeconds.isFinite) {
+        final startDiff =
+            (videoStartTimeSeconds - audioStartTimeSeconds).abs();
+        if (startDiff > 0.04) {
+          return SmartCutVerificationResult.invalid(
+            'Output A/V start_time mismatch ${startDiff.toStringAsFixed(3)}s '
+            'exceeds 0.040s (video=${videoStartTimeSeconds.toStringAsFixed(3)}s, '
+            'audio=${audioStartTimeSeconds.toStringAsFixed(3)}s)',
+          );
+        }
       }
     }
     return const SmartCutVerificationResult.valid();
@@ -949,9 +1109,10 @@ class SmartCutPlanner {
   }
 
   /// Builds the final merge command that stream-copies the concatenated MPEG-TS
-  /// video parts into the final container (adding `-tag:v avc1`,
-  /// `-video_track_timescale`, and `-movflags +faststart` for MP4/MOV/M4V) and
-  /// muxes either no audio or fast-seeked per-segment de-clicked AAC audio.
+  /// video parts into the final container (adding `-tag:v avc3` for mixed
+  /// parts or `-tag:v avc1` for pure copy, `-video_track_timescale`, and
+  /// `-movflags +faststart` for MP4/MOV/M4V) and muxes either no audio or
+  /// fast-seeked per-segment de-clicked AAC audio.
   static String buildMergeCommand({
     required String concatListPath,
     required String sourceInputPath,
@@ -959,6 +1120,7 @@ class SmartCutPlanner {
     required List<(double, double)> keptSegments,
     required bool hasAudio,
     SmartCutVideoParams? videoParams,
+    bool hasMixedParts = true,
   }) {
     final lowerOut = outputPath.trim().toLowerCase();
     final isIsoBmff =
@@ -966,8 +1128,9 @@ class SmartCutPlanner {
         lowerOut.endsWith('.mov') ||
         lowerOut.endsWith('.m4v');
     final timescale = isIsoBmff ? parseTimescale(videoParams?.timeBase) : null;
+    final videoTag = hasMixedParts ? 'avc3' : 'avc1';
     final isoVideoFlags = isIsoBmff
-        ? ' -tag:v avc1${timescale != null ? ' -video_track_timescale $timescale' : ''}'
+        ? ' -tag:v $videoTag${timescale != null ? ' -video_track_timescale $timescale' : ''}'
         : '';
     final faststartFlag = isIsoBmff ? ' -movflags +faststart' : '';
 

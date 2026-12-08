@@ -82,6 +82,9 @@ SmartCutVideoParams _validParams({
   bool isVfr = false,
   int rotation = 0,
   double startTimeSeconds = 0.0,
+  int? refs,
+  double audioStartTimeSeconds = 0.0,
+  int? reorderFrames,
 }) {
   return SmartCutVideoParams(
     codecName: codecName,
@@ -100,6 +103,9 @@ SmartCutVideoParams _validParams({
     isVfr: isVfr,
     rotation: rotation,
     startTimeSeconds: startTimeSeconds,
+    refs: refs,
+    audioStartTimeSeconds: audioStartTimeSeconds,
+    reorderFrames: reorderFrames,
   );
 }
 
@@ -413,6 +419,42 @@ void main() {
         ),
         isTrue,
       );
+      expect(
+        SmartCutPlanner.detectVfr(
+          avgFrameRate: '29.55',
+          rFrameRate: '30/1',
+        ),
+        isTrue,
+      );
+    });
+
+    test('isVfrPackets accepts CFR and detects jittery or drifting VFR packets', () {
+      final cfr = _buildCfrPackets(
+        durationSeconds: 2.0,
+        fps: 30.0,
+        gopSize: 30,
+      );
+      expect(SmartCutPlanner.isVfrPackets(cfr, 30.0), isFalse);
+
+      // < 5 packets cannot establish VFR
+      expect(SmartCutPlanner.isVfrPackets(cfr.take(4).toList(), 30.0), isFalse);
+
+      // >5% of intervals deviate > max(4ms, 15% of frameDur)
+      final jittery = List<SmartCutPacket>.from(cfr);
+      for (var i = 5; i < 15; i++) {
+        jittery[i] = SmartCutPacket(
+          pts: jittery[i].pts + (i.isEven ? 0.012 : -0.012),
+          dts: jittery[i].dts,
+        );
+      }
+      expect(SmartCutPlanner.isVfrPackets(jittery, 30.0), isTrue);
+
+      // Cumulative drift > max(60ms, 2 frames) across span
+      final drifted = <SmartCutPacket>[
+        for (var i = 0; i < 30; i++)
+          SmartCutPacket(pts: i * (1.0 / 28.0), dts: i * (1.0 / 28.0)),
+      ];
+      expect(SmartCutPlanner.isVfrPackets(drifted, 30.0), isTrue);
     });
 
     test('rejects rotated video, non-zero start_time, and HDR transfers', () {
@@ -448,6 +490,21 @@ void main() {
       expect(
         SmartCutPlanner.checkCompatibility(_validParams(startTimeSeconds: 0.002)),
         isNull,
+      );
+      expect(
+        SmartCutPlanner.checkCompatibility(
+          _validParams(audioStartTimeSeconds: 0.03),
+        ),
+        SmartCutFallbackReason.nonZeroStartTime,
+      );
+      expect(
+        SmartCutPlanner.checkCompatibility(
+          _validParams(
+            startTimeSeconds: 0.004,
+            audioStartTimeSeconds: -0.004,
+          ),
+        ),
+        SmartCutFallbackReason.nonZeroStartTime,
       );
 
       expect(
@@ -541,16 +598,50 @@ void main() {
       );
       expect(bgFlags, contains('-color_trc gamma28'));
     });
+
+    test('matches ref count and b-pyramid depth from reorderFrames and B-frames', () {
+      final singleBFlags = SmartCutPlanner.buildMatchedX264Flags(
+        _validParams(hasBFrames: 1, refs: 4, reorderFrames: 1),
+      );
+      expect(
+        singleBFlags,
+        contains('-x264-params "bf=1:open-gop=0:ref=4:b-pyramid=none"'),
+      );
+
+      final pyramidFlags = SmartCutPlanner.buildMatchedX264Flags(
+        _validParams(hasBFrames: 2, refs: 20, reorderFrames: 2),
+      );
+      expect(
+        pyramidFlags,
+        contains('-x264-params "bf=2:open-gop=0:ref=16:b-pyramid=normal"'),
+      );
+
+      final shallowReorderFlags = SmartCutPlanner.buildMatchedX264Flags(
+        _validParams(hasBFrames: 2, refs: 3, reorderFrames: 1),
+      );
+      expect(
+        shallowReorderFlags,
+        contains('-x264-params "bf=2:open-gop=0:ref=3:b-pyramid=none"'),
+      );
+
+      final packets = _buildCfrPackets(
+        durationSeconds: 1.0,
+        fps: 30.0,
+        gopSize: 30,
+        withClosedBFrames: true,
+      );
+      expect(SmartCutPlanner.computeReorderFrames(packets, 30.0), greaterThanOrEqualTo(1));
+    });
   });
 
   group('buildAudioDeclickFilter', () {
-    test('single kept segment uses [1:a:0], aresample, apad, and atrim duration without afade', () {
+    test('single kept segment uses [1:a:0], PTS-start/TB, aresample, apad, and atrim duration without afade', () {
       final filter = SmartCutPlanner.buildAudioDeclickFilter(
         segments: const [(1.5, 5.5)],
       );
 
       expect(filter, contains('[1:a:0]atrim=start=1.500000:end=5.500000'));
-      expect(filter, contains('asetpts=PTS-STARTPTS'));
+      expect(filter, contains('asetpts=PTS-1.500000/TB'));
       expect(filter, contains('aresample=async=1:first_pts=0'));
       expect(
         filter,
@@ -569,7 +660,7 @@ void main() {
         filter,
         contains(
           '[1:a:0]atrim=start=0.000000:end=2.000000,'
-          'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,'
+          'asetpts=PTS-0.000000/TB,aresample=async=1:first_pts=0,'
           'afade=t=out:st=1.995000:d=0.005,'
           'apad=whole_dur=2.000000,atrim=duration=2.000000[a0];',
         ),
@@ -578,7 +669,7 @@ void main() {
         filter,
         contains(
           '[1:a:0]atrim=start=4.000000:end=7.000000,'
-          'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,'
+          'asetpts=PTS-4.000000/TB,aresample=async=1:first_pts=0,'
           'afade=t=in:st=0:d=0.005,'
           'apad=whole_dur=3.000000,atrim=duration=3.000000[a1];',
         ),
@@ -596,7 +687,7 @@ void main() {
         filter,
         contains(
           '[2:a:0]atrim=start=2.000000:end=4.000000,'
-          'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,'
+          'asetpts=PTS-2.000000/TB,aresample=async=1:first_pts=0,'
           'afade=t=in:st=0:d=0.005,afade=t=out:st=1.995000:d=0.005,'
           'apad=whole_dur=2.000000,atrim=duration=2.000000[a1];',
         ),
@@ -733,6 +824,76 @@ void main() {
           fps: 30.0,
           fileSizeBytes: 1024,
         ).isValid,
+        isFalse,
+      );
+    });
+
+    test('fails on A/V duration mismatch, A/V start_time mismatch, and detects non-monotonous DTS logs', () {
+      expect(
+        SmartCutPlanner.validateOutputProbe(
+          hasVideoStream: true,
+          hasAudioStream: true,
+          expectAudio: true,
+          actualDurationSeconds: 4.0,
+          expectedDurationSeconds: 4.0,
+          audioDurationSeconds: 4.15,
+          fps: 30.0,
+          fileSizeBytes: 1024,
+        ).isValid,
+        isFalse,
+      );
+      expect(
+        SmartCutPlanner.validateOutputProbe(
+          hasVideoStream: true,
+          hasAudioStream: true,
+          expectAudio: true,
+          actualDurationSeconds: 4.0,
+          expectedDurationSeconds: 4.0,
+          audioDurationSeconds: 4.05,
+          videoStartTimeSeconds: 0.0,
+          audioStartTimeSeconds: 0.0,
+          fps: 30.0,
+          fileSizeBytes: 1024,
+        ).isValid,
+        isTrue,
+      );
+      expect(
+        SmartCutPlanner.validateOutputProbe(
+          hasVideoStream: true,
+          hasAudioStream: true,
+          expectAudio: true,
+          actualDurationSeconds: 4.0,
+          expectedDurationSeconds: 4.0,
+          videoStartTimeSeconds: 0.0,
+          audioStartTimeSeconds: 0.06,
+          fps: 30.0,
+          fileSizeBytes: 1024,
+        ).isValid,
+        isFalse,
+      );
+      expect(
+        SmartCutPlanner.validateOutputProbe(
+          hasVideoStream: true,
+          hasAudioStream: false,
+          expectAudio: false,
+          actualDurationSeconds: 4.0,
+          expectedDurationSeconds: 4.0,
+          audioDurationSeconds: 9.0,
+          videoStartTimeSeconds: 0.0,
+          audioStartTimeSeconds: 1.0,
+          fps: 30.0,
+          fileSizeBytes: 1024,
+        ).isValid,
+        isTrue,
+      );
+      expect(
+        SmartCutPlanner.hasNonMonotonousDtsWarning(
+          '[mp4 @ 0x1] Non-monotonous DTS in output stream 0:0',
+        ),
+        isTrue,
+      );
+      expect(
+        SmartCutPlanner.hasNonMonotonousDtsWarning('muxing completed cleanly'),
         isFalse,
       );
     });
@@ -961,16 +1122,39 @@ packet,2.000000,1.933333,K__
       );
       expect(merge, contains('-ss 2.000000 -t 4.500000 -i "C:/clips/src.mp4"'));
       expect(merge, contains('-ss 9.500000 -t 3.000000 -i "C:/clips/src.mp4"'));
-      expect(merge, contains('[1:a:0]atrim=start=0.500000:end=4.000000'));
-      expect(merge, contains('[2:a:0]atrim=start=0.500000:end=2.500000'));
+      expect(merge, contains('[1:a:0]atrim=start=0.500000:end=4.000000,asetpts=PTS-0.500000/TB'));
+      expect(merge, contains('[2:a:0]atrim=start=0.500000:end=2.500000,asetpts=PTS-0.500000/TB'));
       expect(merge, contains('atrim=duration=3.500000'));
       expect(merge, contains('-c:v copy'));
-      expect(merge, contains('-tag:v avc1'));
+      expect(merge, contains('-tag:v avc3'));
       expect(merge, contains('-video_track_timescale 90000'));
       expect(merge, contains('-sn -dn'));
       expect(merge, contains('-c:a aac -b:a 192k'));
       expect(merge, contains('-movflags +faststart'));
       expect(merge, contains('-map 0:v:0 -map "[outa]"'));
+
+      final pureCopyMerge = SmartCutPlanner.buildMergeCommand(
+        concatListPath: 'C:/tmp/concat.txt',
+        sourceInputPath: 'C:/clips/src.mp4',
+        outputPath: 'C:/clips/out.mp4',
+        keptSegments: const [(2.0, 6.0)],
+        hasAudio: false,
+        videoParams: params,
+        hasMixedParts: false,
+      );
+      expect(pureCopyMerge, contains('-tag:v avc1'));
+      expect(pureCopyMerge, isNot(contains('-tag:v avc3')));
+
+      expect(
+        SmartCutPlanner.hasMixedPartTypes([reencodePart, copyPart]),
+        isTrue,
+      );
+      expect(
+        SmartCutPlanner.hasMixedPartTypes([reencodePart, reencodePart]),
+        isTrue,
+      );
+      expect(SmartCutPlanner.hasMixedPartTypes([copyPart]), isFalse);
+      expect(SmartCutPlanner.hasMixedPartTypes([reencodePart]), isFalse);
 
       final kept = SmartCutPlanner.computeKeptSegments(
         const [(2.0, 4.0), (7.0, 8.0)],

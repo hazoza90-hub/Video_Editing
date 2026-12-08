@@ -520,7 +520,7 @@ void main() {
       expect(
         command,
         contains(
-          '[0:a]atrim=start=0.000:end=10.000,asetpts=PTS-STARTPTS[a0];',
+          '[0:a]atrim=start=0.000:end=10.000,asetpts=PTS-0.000/TB,aresample=async=1:first_pts=0[a0];',
         ),
       );
       expect(
@@ -530,7 +530,7 @@ void main() {
       expect(
         command,
         contains(
-          '[0:a]atrim=start=15.000:end=40.000,asetpts=PTS-STARTPTS[a1];',
+          '[0:a]atrim=start=15.000:end=40.000,asetpts=PTS-15.000/TB,aresample=async=1:first_pts=0[a1];',
         ),
       );
       expect(
@@ -540,7 +540,7 @@ void main() {
       expect(
         command,
         contains(
-          '[0:a]atrim=start=50.000:end=60.000,asetpts=PTS-STARTPTS[a2];',
+          '[0:a]atrim=start=50.000:end=60.000,asetpts=PTS-50.000/TB,aresample=async=1:first_pts=0[a2];',
         ),
       );
       expect(

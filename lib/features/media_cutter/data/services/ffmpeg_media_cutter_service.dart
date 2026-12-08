@@ -4,8 +4,11 @@ import 'dart:io';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit_config.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_session.dart';
+import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/media_information_session.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:ffmpeg_kit_flutter_new/statistics.dart';
+import 'package:ffmpeg_kit_flutter_new/stream_information.dart';
 import '../../../../core/utils/logger.dart';
 import 'ffmpeg_smart_cut_service.dart';
 import 'smart_cut_planner.dart';
@@ -53,6 +56,7 @@ class FfmpegMediaCutterService {
   final FfmpegSmartCutService _smartCutService;
   bool _cancelled = false;
   FFmpegSession? _activeSession;
+  MediaInformationSession? _activeMediaInfoSession;
   void Function(double progress)? _progressSink;
   double Function(double timeMs)? _progressMapper;
   int _activePartIndex = 0;
@@ -190,9 +194,9 @@ class FfmpegMediaCutterService {
 
     final filter =
         '[0:v]trim=start=0.000:end=$start,setpts=PTS-STARTPTS[v0];'
-        '[0:a]atrim=start=0.000:end=$start,asetpts=PTS-STARTPTS[a0];'
+        '[0:a]atrim=start=0.000:end=$start,asetpts=PTS-0.000/TB,aresample=async=1:first_pts=0[a0];'
         '[0:v]trim=start=$end:end=$total,setpts=PTS-STARTPTS[v1];'
-        '[0:a]atrim=start=$end:end=$total,asetpts=PTS-STARTPTS[a1];'
+        '[0:a]atrim=start=$end:end=$total,asetpts=PTS-$end/TB,aresample=async=1:first_pts=0[a1];'
         '[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]';
     return '-i $input -filter_complex "$filter" '
         '-map "[outv]" -map "[outa]" '
@@ -363,6 +367,8 @@ class FfmpegMediaCutterService {
   static const Set<String> _fastCopyVideoCodecs = {'h264', 'hevc', 'h265', 'mpeg4'};
   static const Set<String> _fastCopyAudioCodecs = {'aac', 'mp3'};
 
+  static const double maxFastCopyAvDriftSeconds = 0.04;
+
   /// Pure compatibility decision for stream-copy exports: only widely muxed
   /// codec pairs are allowed. vp8/vp9/opus and anything unknown are rejected
   /// on purpose — they either mux poorly into mp4 or trip up players.
@@ -375,6 +381,42 @@ class FfmpegMediaCutterService {
     final audio = audioCodec?.trim().toLowerCase() ?? '';
     if (!_fastCopyVideoCodecs.contains(video)) return false;
     return audio.isEmpty || _fastCopyAudioCodecs.contains(audio);
+  }
+
+  /// Validates that stream-copied video and audio streams stay within
+  /// [maxDriftSeconds] (`0.04s`) in duration and optionally `start_time`.
+  static bool isFastCopyAvSyncValid({
+    required double? videoDurationSeconds,
+    required double? audioDurationSeconds,
+    double? videoStartTimeSeconds,
+    double? audioStartTimeSeconds,
+    bool checkStartTimes = true,
+    double maxDriftSeconds = maxFastCopyAvDriftSeconds,
+  }) {
+    if (videoDurationSeconds == null ||
+        !videoDurationSeconds.isFinite ||
+        videoDurationSeconds <= 0.0) {
+      return false;
+    }
+    if (audioDurationSeconds == null ||
+        !audioDurationSeconds.isFinite ||
+        audioDurationSeconds <= 0.0) {
+      return false;
+    }
+    if ((videoDurationSeconds - audioDurationSeconds).abs() > maxDriftSeconds) {
+      return false;
+    }
+    if (checkStartTimes &&
+        videoStartTimeSeconds != null &&
+        audioStartTimeSeconds != null &&
+        videoStartTimeSeconds.isFinite &&
+        audioStartTimeSeconds.isFinite) {
+      if ((videoStartTimeSeconds - audioStartTimeSeconds).abs() >
+          maxDriftSeconds) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Inserts [suffix] before the extension of an output path, e.g.
@@ -477,9 +519,9 @@ class FfmpegMediaCutterService {
 
     final filter =
         '[0:v]trim=start=$preStart:end=$preEnd,setpts=PTS-STARTPTS[v0];'
-        '[0:a]atrim=start=$preStart:end=$preEnd,asetpts=PTS-STARTPTS[a0];'
+        '[0:a]atrim=start=$preStart:end=$preEnd,asetpts=PTS-$preStart/TB,aresample=async=1:first_pts=0[a0];'
         '[0:v]trim=start=$postStart:end=$postEnd,setpts=PTS-STARTPTS[v1];'
-        '[0:a]atrim=start=$postStart:end=$postEnd,asetpts=PTS-STARTPTS[a1];'
+        '[0:a]atrim=start=$postStart:end=$postEnd,asetpts=PTS-$postStart/TB,aresample=async=1:first_pts=0[a1];'
         '[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]';
     return '-i $input -filter_complex "$filter" '
         '-map "[outv]" -map "[outa]" '
@@ -728,7 +770,10 @@ class FfmpegMediaCutterService {
         .toList();
     final intermediates = [...partPaths, if (needsMerge) listFilePath];
 
+    final verifyAvSync =
+        needsMerge && mediaType == CutterMediaType.video && hasAudio;
     var copySucceeded = true;
+    var avDriftDetected = false;
     _activePartCount = commands.length;
     _enableProgressReporting(onProgress, _partAwareProgress);
     try {
@@ -737,6 +782,24 @@ class FfmpegMediaCutterService {
         if (_cancelled) throw const MediaCutterCancelledException();
         _startPart(i, commands[i].durationSeconds);
         await _runSplitPart(commands[i], 'Fast remove step ${i + 1}');
+        if (verifyAvSync) {
+          final isMergeStep = i == commands.length - 1;
+          final synced = await _probeFastCopyAvSync(
+            commands[i].outputPath,
+            checkStartTimes: isMergeStep,
+          );
+          if (!synced) {
+            if (isMergeStep) _deleteQuietly([outputPath]);
+            AppLogger().w(
+              'Media cutter fast remove A/V drift detected '
+              '(> ${maxFastCopyAvDriftSeconds}s) at step ${i + 1}; '
+              'falling back to Smart Cut',
+            );
+            avDriftDetected = true;
+            copySucceeded = false;
+            break;
+          }
+        }
         onProgress?.call((i + 1) / commands.length);
       }
     } on MediaCutterCancelledException {
@@ -755,6 +818,19 @@ class FfmpegMediaCutterService {
 
     if (!copySucceeded) {
       if (_cancelled) throw const MediaCutterCancelledException();
+      if (avDriftDetected) {
+        _deleteQuietly([outputPath]);
+        return _cutSmartRemoveInternal(
+          inputPath: inputPath,
+          outputPath: outputPath,
+          removeStartSeconds: removeStartSeconds,
+          removeEndSeconds: removeEndSeconds,
+          totalDurationSeconds: totalDurationSeconds,
+          mediaType: mediaType,
+          hasAudio: hasAudio,
+          onProgress: onProgress,
+        );
+      }
       return _cutInternal(
         inputPath: inputPath,
         outputPath: outputPath,
@@ -871,7 +947,10 @@ class FfmpegMediaCutterService {
         .toList();
     final intermediates = [...partPaths, if (needsMerge) listFilePath];
 
+    final verifyAvSync =
+        needsMerge && mediaType == CutterMediaType.video && hasAudio;
     var copySucceeded = true;
+    var avDriftDetected = false;
     _activePartCount = commands.length;
     _enableProgressReporting(onProgress, _partAwareProgress);
     try {
@@ -880,6 +959,24 @@ class FfmpegMediaCutterService {
         if (_cancelled) throw const MediaCutterCancelledException();
         _startPart(i, commands[i].durationSeconds);
         await _runSplitPart(commands[i], 'Fast multi remove step ${i + 1}');
+        if (verifyAvSync) {
+          final isMergeStep = i == commands.length - 1;
+          final synced = await _probeFastCopyAvSync(
+            commands[i].outputPath,
+            checkStartTimes: isMergeStep,
+          );
+          if (!synced) {
+            if (isMergeStep) _deleteQuietly([outputPath]);
+            AppLogger().w(
+              'Media cutter fast multi remove A/V drift detected '
+              '(> ${maxFastCopyAvDriftSeconds}s) at step ${i + 1}; '
+              'falling back to Smart Cut',
+            );
+            avDriftDetected = true;
+            copySucceeded = false;
+            break;
+          }
+        }
         onProgress?.call((i + 1) / commands.length);
       }
     } on MediaCutterCancelledException {
@@ -898,6 +995,18 @@ class FfmpegMediaCutterService {
 
     if (!copySucceeded) {
       if (_cancelled) throw const MediaCutterCancelledException();
+      if (avDriftDetected) {
+        _deleteQuietly([outputPath]);
+        return _cutSmartMultiRemoveInternal(
+          inputPath: inputPath,
+          outputPath: outputPath,
+          ranges: ranges,
+          totalDurationSeconds: totalDurationSeconds,
+          mediaType: mediaType,
+          hasAudio: hasAudio,
+          onProgress: onProgress,
+        );
+      }
       return _cutMultiRemoveInternal(
         inputPath: inputPath,
         outputPath: outputPath,
@@ -1263,6 +1372,31 @@ class FfmpegMediaCutterService {
     void Function(double progress)? onProgress,
   }) async {
     _cancelled = false;
+    return _cutSmartRemoveInternal(
+      inputPath: inputPath,
+      outputPath: outputPath,
+      removeStartSeconds: removeStartSeconds,
+      removeEndSeconds: removeEndSeconds,
+      totalDurationSeconds: totalDurationSeconds,
+      mediaType: mediaType,
+      hasAudio: hasAudio,
+      preProbedParams: preProbedParams,
+      onProgress: onProgress,
+    );
+  }
+
+  Future<String?> _cutSmartRemoveInternal({
+    required String inputPath,
+    required String outputPath,
+    required double removeStartSeconds,
+    required double removeEndSeconds,
+    required double totalDurationSeconds,
+    required CutterMediaType mediaType,
+    bool hasAudio = true,
+    SmartCutVideoParams? preProbedParams,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (_cancelled) throw const MediaCutterCancelledException();
     _validateRange(removeStartSeconds, removeEndSeconds);
     if (totalDurationSeconds <= 0) {
       throw ArgumentError('totalDurationSeconds must be positive');
@@ -1323,6 +1457,29 @@ class FfmpegMediaCutterService {
     void Function(double progress)? onProgress,
   }) async {
     _cancelled = false;
+    return _cutSmartMultiRemoveInternal(
+      inputPath: inputPath,
+      outputPath: outputPath,
+      ranges: ranges,
+      totalDurationSeconds: totalDurationSeconds,
+      mediaType: mediaType,
+      hasAudio: hasAudio,
+      preProbedParams: preProbedParams,
+      onProgress: onProgress,
+    );
+  }
+
+  Future<String?> _cutSmartMultiRemoveInternal({
+    required String inputPath,
+    required String outputPath,
+    required List<RemoveRange> ranges,
+    required double totalDurationSeconds,
+    required CutterMediaType mediaType,
+    bool hasAudio = true,
+    SmartCutVideoParams? preProbedParams,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (_cancelled) throw const MediaCutterCancelledException();
     final kept = _keptSegments(ranges, totalDurationSeconds);
     if (kept.isEmpty) {
       throw ArgumentError('Cannot remove the entire media file');
@@ -1421,7 +1578,94 @@ class FfmpegMediaCutterService {
     // Fire-and-forget: if the session already finished, the cancel request is
     // harmless and the _cancelled flag still reports the cancellation.
     _activeSession?.cancel().ignore();
+    _activeMediaInfoSession?.cancel().ignore();
     _smartCutService.cancel();
+  }
+
+  Future<bool> _probeFastCopyAvSync(
+    String path, {
+    required bool checkStartTimes,
+  }) async {
+    if (_cancelled) throw const MediaCutterCancelledException();
+    try {
+      final completer = Completer<MediaInformationSession>();
+      final session = await FFprobeKit.getMediaInformationAsync(
+        path,
+        (completed) {
+          if (!completer.isCompleted) completer.complete(completed);
+        },
+      );
+      _activeMediaInfoSession = session;
+      if (_cancelled) session.cancel().ignore();
+      final completed = await completer.future;
+      _activeMediaInfoSession = null;
+      if (_cancelled) throw const MediaCutterCancelledException();
+
+      final info = completed.getMediaInformation();
+      if (info == null) return false;
+
+      StreamInformation? videoStream;
+      StreamInformation? audioStream;
+      for (final stream in info.getStreams()) {
+        final type = stream.getType();
+        if (type == 'video' && videoStream == null) {
+          videoStream = stream;
+        } else if (type == 'audio' && audioStream == null) {
+          audioStream = stream;
+        }
+        if (videoStream != null && audioStream != null) break;
+      }
+      if (videoStream == null || audioStream == null) return false;
+
+      final videoDuration = _parsePositiveDouble(
+        _readStreamProp(videoStream, 'duration'),
+      );
+      final audioDuration = _parsePositiveDouble(
+        _readStreamProp(audioStream, 'duration'),
+      );
+      final videoStart = _parseSignedDouble(
+        _readStreamProp(videoStream, 'start_time'),
+      );
+      final audioStart = _parseSignedDouble(
+        _readStreamProp(audioStream, 'start_time'),
+      );
+
+      return isFastCopyAvSyncValid(
+        videoDurationSeconds: videoDuration,
+        audioDurationSeconds: audioDuration,
+        videoStartTimeSeconds: videoStart,
+        audioStartTimeSeconds: audioStart,
+        checkStartTimes: checkStartTimes,
+      );
+    } on MediaCutterCancelledException {
+      rethrow;
+    } catch (e, stack) {
+      AppLogger().e('Fast copy A/V sync probe failed for $path', e, stack);
+      return false;
+    }
+  }
+
+  static String? _readStreamProp(StreamInformation? stream, String key) {
+    if (stream == null) return null;
+    final raw = stream.getProperty(key);
+    if (raw == null) return null;
+    final str = raw.toString().trim();
+    return str.isEmpty ? null : str;
+  }
+
+  static double? _parsePositiveDouble(String? raw) {
+    final parsed = _parseSignedDouble(raw);
+    if (parsed == null || parsed <= 0.0) return null;
+    return parsed;
+  }
+
+  static double? _parseSignedDouble(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.toUpperCase() == 'N/A') return null;
+    final parsed = double.tryParse(trimmed);
+    if (parsed == null || !parsed.isFinite) return null;
+    return parsed;
   }
 
   /// Runs a command and resolves when it finishes. Stores the live session so
@@ -1604,7 +1848,7 @@ class FfmpegMediaCutterService {
       filter.write('[0:v]trim=start=$start:end=$end,'
           'setpts=PTS-STARTPTS[v$i];');
       filter.write('[0:a]atrim=start=$start:end=$end,'
-          'asetpts=PTS-STARTPTS[a$i];');
+          'asetpts=PTS-$start/TB,aresample=async=1:first_pts=0[a$i];');
       concatInputs.write('[v$i][a$i]');
     }
     filter.write('${concatInputs}concat=n=$n:v=1:a=1[outv][outa]');
